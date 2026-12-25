@@ -57,7 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for required in tests/test_o3de_controller.py tests/test_o3de_queue.py tests/test_credit_watchdog.py; do
+          for required in tests/test_o3de_controller.py tests/test_o3de_queue.py tests/test_credit_watchdog.py tests/test_o3de_task_runner.py; do
             if [[ ! -f "$required" ]]; then
               echo "::error::Required test file $required is missing."
               exit 1
