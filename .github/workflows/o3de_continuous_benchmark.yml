@@ -57,16 +57,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f tests/test_o3de_controller.py ]]; then
-            echo '::error::Required tests/test_o3de_controller.py is missing.'
-            exit 1
-          fi
+          for required in tests/test_o3de_controller.py tests/test_o3de_queue.py tests/test_credit_watchdog.py; do
+            if [[ ! -f "$required" ]]; then
+              echo "::error::Required test file $required is missing."
+              exit 1
+            fi
+          done
           python - <<'PY'
           import sys
           import unittest
 
           suite = unittest.defaultTestLoader.discover(
-              start_dir="tests", pattern="test_o3de_controller.py"
+              start_dir="tests", pattern="test_*.py"
           )
           count = suite.countTestCases()
           if count < 1:
