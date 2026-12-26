@@ -128,6 +128,11 @@ def run_stage(name, command, cwd, env, timeout, logs, stages):
     return output
 import tempfile
 import unittest
+import subprocess
+import sys
+import io
+import importlib.util
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 import test_task001_build as c
@@ -177,5 +182,28 @@ class CandidateGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(c.GateError, 'refusing overwrite'):
                 c.write_overlay(Path(td))
             self.assertEqual(p.read_text(encoding='utf-8'), 'keep')
+    def test_cli_exception_annotation_redacts_details(self):
+        runner = Path(__file__).with_name('task001_build.py')
+        spec = importlib.util.spec_from_file_location('candidate_runner', runner)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        captured = io.StringIO()
+        with redirect_stderr(captured):
+            code = module.report_cli_exception(RuntimeError('SECRET_SENTINEL'))
+        self.assertEqual(code, 2)
+        self.assertIn('::error title=Task001 runner startup::', captured.getvalue())
+        self.assertIn('UnexpectedError', captured.getvalue())
+        self.assertNotIn('SECRET_SENTINEL', captured.getvalue())
+
+    def test_cli_subcommands_construct_with_pinned_sha(self):
+        runner = Path(__file__).with_name('task001_build.py')
+        for subcommand in ('preflight', 'build'):
+            with self.subTest(subcommand=subcommand):
+                proc = subprocess.run([sys.executable, str(runner), subcommand, '--help'],
+                    capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn('--expected-sha', proc.stdout)
+                self.assertNotIn('NameError', proc.stderr)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
