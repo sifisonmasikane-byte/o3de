@@ -1,0 +1,208 @@
+name: O3DE Task 001 bounded build candidate
+
+on:
+  push:
+    branches:
+      - wip/o3de-upload-20261225-1934
+    paths:
+      - .github/workflows/o3de_task001_build.yml
+      - output/o3de_task001_build_work/task001_build.py
+      - output/o3de_task001_build_work/test_task001_build.py
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: o3de-task001-bounded-build
+  cancel-in-progress: false
+
+jobs:
+  task001:
+    if: github.repository == 'sifisonmasikane-byte/o3de' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[task001-once]')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: none
+    env:
+      SOURCE_SHA: aa43dd94178570f8a944718d37ff797b5321247f
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+
+    steps:
+      - name: Expand ephemeral runner workspace and remove unused preinstalls
+        # Same pinned disk action used by the inspected upstream O3DE Linux CI.
+        # It operates on this disposable hosted VM only; measured guards below decide whether to proceed.
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c
+        id: disk_space
+        timeout-minutes: 8
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 256
+          swap-size-mb: 2048
+          remove-dotnet: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          remove-android: 'true'
+
+      - name: Measure runner resources and validate pin input
+        id: runner_preflight
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" == 'aa43dd94178570f8a944718d37ff797b5321247f' ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo 'Disk available before downloads:'
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          free_kib=$(df --output=avail -k "$GITHUB_WORKSPACE" | tail -n 1 | tr -d ' ')
+          (( free_kib >= 70 * 1024 * 1024 )) || { echo 'Need >=70 GiB free after runner expansion; stopping.'; exit 2; }
+          echo "Runner RAM and CPU:"
+          free -h
+          nproc
+
+      - name: Fetch candidate tools by workflow commit, anonymously
+        id: candidate_fetch
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          CAND="$GITHUB_WORKSPACE/task001-candidate"
+          mkdir -p "$CAND"
+          git -C "$CAND" init -q
+          git -C "$CAND" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$CAND" -c protocol.version=2 fetch --filter=blob:none --depth=1 --no-tags origin "$GITHUB_SHA"
+          git -C "$CAND" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$CAND" rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f "$CAND/output/o3de_task001_build_work/task001_build.py"
+          test -f "$CAND/output/o3de_task001_build_work/test_task001_build.py"
+
+      - name: Run fail-closed mock tests
+        id: mock_tests
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/task001-candidate/output/o3de_task001_build_work"
+          python3 -m unittest -v test_task001_build.py
+
+      - name: Fetch pinned O3DE source anonymously
+        id: source_fetch
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/o3de-source"
+          mkdir -p "$SRC"
+          git -C "$SRC" init -q
+          git -C "$SRC" remote add origin https://github.com/sifisonmasikane-byte/o3de.git
+          git -C "$SRC" -c protocol.version=2 fetch --filter=blob:none --depth=1 --no-tags origin "$SOURCE_SHA"
+          git -C "$SRC" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C "$SRC" remote get-url origin)" = 'https://github.com/sifisonmasikane-byte/o3de.git'
+          echo "Pinned source: $(git -C "$SRC" rev-parse HEAD)"
+          echo 'Disk after partial shallow source fetch:'
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install pinned O3DE Linux runtime/build package manifest
+        id: dependencies
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/o3de-source"
+          cd "$SRC/scripts/build/build_node/Platform/Linux"
+          # This reviewed upstream script only installs the pinned Ubuntu package manifest.
+          # It is run as root only inside the short-lived GitHub-hosted VM.
+          sudo timeout --signal=TERM --kill-after=15s 10m bash ./install-ubuntu-packages.sh
+          echo 'Disk after apt dependencies:'
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Fetch pinned O3DE Python runtime, no credentials
+        id: python_runtime
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/o3de-source"
+          TP="$GITHUB_WORKSPACE/o3de-task001-thirdparty"
+          mkdir -p "$TP"
+          env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+            LY_3RDPARTY_PATH="$TP" \
+            LY_PACKAGE_SERVER_URLS='https://prod.packages.o3debinaries.org;https://dev.packages.o3debinaries.org' \
+            bash "$SRC/python/get_python.sh"
+
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+      - name: Configure, build exact targets, run nonzero AzCore CTest
+        id: build_ctest
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          CAND="$GITHUB_WORKSPACE/task001-candidate/output/o3de_task001_build_work"
+          env -u GITHUB_TOKEN -u GH_TOKEN -u ACTIONS_RUNTIME_TOKEN -u RUNNER_TOKEN \
+            python3 "$CAND/task001_build.py" build \
+              --source "$GITHUB_WORKSPACE/o3de-source" \
+              --workspace "$GITHUB_WORKSPACE" \
+              --build-dir "$GITHUB_WORKSPACE/o3de-task001-build" \
+              --thirdparty-dir "$GITHUB_WORKSPACE/o3de-task001-thirdparty" \
+              --expected-sha "$SOURCE_SHA" \
+              --report "$GITHUB_WORKSPACE/benchmarks/latest_o3de_benchmark.json" \
+              --logs "$GITHUB_WORKSPACE/task001-logs"
+          cat "$GITHUB_WORKSPACE/benchmarks/latest_o3de_benchmark.json"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+
+      - name: Always summarize outcome without raw build logs
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        env:
+          DISK_ACTION: ${{ steps.disk_space.outcome || 'not reached' }}
+          PREFLIGHT: ${{ steps.runner_preflight.outcome || 'not reached' }}
+          CANDIDATE_FETCH: ${{ steps.candidate_fetch.outcome || 'not reached' }}
+          MOCK_TESTS: ${{ steps.mock_tests.outcome || 'not reached' }}
+          SOURCE_FETCH: ${{ steps.source_fetch.outcome || 'not reached' }}
+          DEPENDENCIES: ${{ steps.dependencies.outcome || 'not reached' }}
+          PYTHON_RUNTIME: ${{ steps.python_runtime.outcome || 'not reached' }}
+          BUILD_CTEST: ${{ steps.build_ctest.outcome || 'not reached' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          print('## O3DE Task 001 bounded build attempt')
+          print()
+          print(f"- WIP commit: `{os.environ.get('GITHUB_SHA', 'unknown')}`")
+          print('- Engine source pin: `aa43dd94178570f8a944718d37ff797b5321247f`')
+          print('- Runner: standard `ubuntu-24.04`; maximum job duration 90 minutes; no paid/larger runner.')
+          print('- LLM benchmark: **NOT CONFIGURED / NOT RUN**.')
+          print()
+          print('| Stage | Outcome |')
+          print('|---|---|')
+          for label, key in [('Disk expansion','DISK_ACTION'), ('Runner preflight','PREFLIGHT'),
+              ('Candidate fetch','CANDIDATE_FETCH'), ('Mock tests','MOCK_TESTS'),
+              ('Pinned source fetch','SOURCE_FETCH'), ('Dependencies','DEPENDENCIES'),
+              ('Python runtime','PYTHON_RUNTIME'), ('Configure/build/CTest','BUILD_CTEST')]:
+              print(f"| {label} | `{os.environ.get(key, 'unknown')}` |")
+          report = Path(os.environ['GITHUB_WORKSPACE']) / 'benchmarks/latest_o3de_benchmark.json'
+          if report.is_file():
+              try:
+                  data = json.loads(report.read_text(encoding='utf-8'))
+                  print()
+                  print(f"**Task 001 result: {data.get('outcome', 'UNKNOWN')}**")
+                  print(f"- Final free space: {data.get('final_free_gib', 'unknown')} GiB")
+                  print(f"- AzCore tests reported: {data.get('azcore_test_count', 0)}")
+                  blocker = str(data.get('blocker', ''))[:500]
+                  if blocker:
+                      print(f"- Bounded diagnostic: `{blocker}`")
+                  for name, stage in data.get('stages', {}).items():
+                      print(f"- {name}: {stage.get('status', 'UNKNOWN')} in {stage.get('seconds', 'unknown')}s")
+              except Exception:
+                  print('\nTask 001 metrics file exists but could not be parsed; no pass claimed.')
+          else:
+              print('\n**Task 001: NOT COMPLETED / NO metrics report produced.** See step outcomes above; no pass claimed.')
+          print()
+          print('No raw logs, secrets, or credentials are copied into this summary.')
+          PY
