@@ -29,11 +29,11 @@ def run_build(source, workspace, build, thirdparty, expected_sha, report, logs):
         env["O3DE_TASK001_THIRDPARTY_DIR"] = str(thirdparty.resolve())
         env.update({"DISPLAY": "", "WAYLAND_DISPLAY": "", "QT_QPA_PLATFORM": "offscreen"})
         result["temporary_preset_overlay"] = str(write_overlay(source))
-        run_stage("configure", ["cmake", "--preset", "linux-ninja-headless"], source, env, 300, logs, result["stages"])
+        run_stage("configure", ["cmake", "--preset", "linux-ninja-headless"], source, env, 420, logs, result["stages"])
         if disk_gib(workspace) < 8:
             raise GateError("less than 8 GiB remain after configure; stop before compilation")
         inventory = run_stage("target_inventory", ["ninja", "-C", str(build), "-t", "targets", "all"],
-                              source, env, 45, logs, result["stages"])
+                              source, env, 60, logs, result["stages"])
         targets = resolve_targets(target_names(inventory))
         result["resolved_targets"] = targets
         run_stage("build", ["cmake", "--build", str(build), "--config", "profile",
@@ -41,7 +41,7 @@ def run_build(source, workspace, build, thirdparty, expected_sha, report, logs):
         if disk_gib(workspace) < 8:
             raise GateError("less than 8 GiB remain after compilation; stop before CTest")
         listing = run_stage("ctest_inventory", ["ctest", "--test-dir", str(build), "-C", "profile",
-                    "--show-only=json-v1"], source, env, 45, logs, result["stages"])
+                    "--show-only=json-v1"], source, env, 60, logs, result["stages"])
         try:
             tests = json.loads(listing).get("tests", [])
         except (json.JSONDecodeError, AttributeError) as exc:
@@ -50,7 +50,7 @@ def run_build(source, workspace, build, thirdparty, expected_sha, report, logs):
         result["selected_azcore_ctest_names"] = names
         pattern = "^" + "$|^".join(re.escape(name) for name in names) + "$"
         test_output = run_stage("ctest", ["ctest", "--test-dir", str(build), "-C", "profile",
-                    "--output-on-failure", "--no-tests=error", "-R", pattern], source, env, 300, logs, result["stages"])
+                    "--output-on-failure", "--no-tests=error", "-R", pattern], source, env, 240, logs, result["stages"])
         result["azcore_test_count"] = assert_ctest_passed(test_output, 0)
         result["outcome"] = "PASS"
     except Exception as exc:
