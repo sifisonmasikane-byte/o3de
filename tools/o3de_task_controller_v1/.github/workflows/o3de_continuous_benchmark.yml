@@ -1,0 +1,199 @@
+name: O3DE Controller Validation
+
+on:
+  push:
+    branches:
+      - 'wip/o3de-upload-*'
+  workflow_dispatch:
+    inputs:
+      run_controller_benchmark:
+        description: 'Run the controller benchmark (exploratory; no credentials are supplied)'
+        required: true
+        default: false
+        type: boolean
+      run_configured_engine_build:
+        description: 'Build and run CTest only in an already-configured local build/ directory'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: o3de-upload-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Controller checks and optional engine build
+    if: ${{ startsWith(github.ref, 'refs/heads/wip/o3de-upload-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out selected WIP ref (read-only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Syntax-check the controller
+        shell: bash
+        run: |
+          set -euo pipefail
+          controller='scripts/run_o3de_llm_benchmark.py'
+          if [[ ! -f "$controller" ]]; then
+            echo '::error::Required controller is missing; refusing to report a validation pass.'
+            exit 1
+          fi
+          python -m py_compile "$controller"
+          echo 'Controller syntax check: PASS (py_compile).'
+
+      - name: Run controller unit tests (require at least one test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for required in tests/test_o3de_controller.py tests/test_o3de_queue.py tests/test_credit_watchdog.py tests/test_o3de_task_runner.py tests/test_o3de_task001_preflight.py; do
+            if [[ ! -f "$required" ]]; then
+              echo "::error::Required test file $required is missing."
+              exit 1
+            fi
+          done
+          python - <<'PY'
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover(
+              start_dir="tests", pattern="test_*.py"
+          )
+          count = suite.countTestCases()
+          if count < 1:
+              print("::error::No tests were discovered in tests/test_o3de_controller.py.")
+              raise SystemExit(1)
+          print(f"Discovered {count} controller test(s).")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PY
+
+      - name: Controller benchmark (manual opt-in only)
+        id: controller_benchmark
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_controller_benchmark == true }}
+        shell: bash
+        env:
+          # No provider keys or other secrets are mapped into this process.
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set -euo pipefail
+          python scripts/run_o3de_llm_benchmark.py status
+          echo 'controller_status=NOT_CONFIGURED' >> "$GITHUB_OUTPUT"
+          echo 'LLM benchmark: NOT CONFIGURED and NOT RUN.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report benchmark not requested
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_controller_benchmark != true }}
+        shell: bash
+        run: |
+          echo '::notice::Controller benchmark was not requested. No LLM/provider credentials are supplied.'
+          echo 'Controller benchmark: NOT REQUESTED (no result claimed).' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check configured O3DE build availability
+        id: engine_preflight
+        shell: bash
+        env:
+          RUN_ENGINE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_configured_engine_build == true }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUN_ENGINE_BUILD" != 'true' ]]; then
+            echo 'engine_status=NOT_REQUESTED' >> "$GITHUB_OUTPUT"
+            echo 'O3DE build/CTest: NOT REQUESTED.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ctest >/dev/null 2>&1; then
+            echo 'engine_status=UNAVAILABLE' >> "$GITHUB_OUTPUT"
+            echo '::notice::O3DE build/CTest unavailable: CMake or CTest is not installed.'
+            echo 'O3DE build/CTest: UNAVAILABLE (required tool missing; not counted as a pass).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! -f CMakeLists.txt || ! -f build/CMakeCache.txt ]]; then
+            echo 'engine_status=UNAVAILABLE' >> "$GITHUB_OUTPUT"
+            echo '::notice::O3DE build/CTest unavailable: root CMakeLists.txt or preconfigured build/CMakeCache.txt is missing.'
+            echo 'O3DE build/CTest: UNAVAILABLE (no explicit preconfigured build/; not counted as a pass).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cache_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' build/CMakeCache.txt | head -n 1)"
+          workspace="$(pwd -P)"
+          if [[ -z "$cache_source" || "$(realpath "$cache_source")" != "$workspace" ]]; then
+            echo 'engine_status=UNAVAILABLE' >> "$GITHUB_OUTPUT"
+            echo '::notice::O3DE build/CTest unavailable: build/CMakeCache.txt does not identify this checkout as its configured source.'
+            echo 'O3DE build/CTest: UNAVAILABLE (configuration does not match this checkout; not counted as a pass).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo 'engine_status=READY' >> "$GITHUB_OUTPUT"
+          echo 'Configured O3DE build detected; build and nonzero-test checks will run.'
+
+      - name: Build configured O3DE tree
+        if: ${{ steps.engine_preflight.outputs.engine_status == 'READY' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel 2
+
+      - name: Require discovered CTest tests
+        if: ${{ steps.engine_preflight.outputs.engine_status == 'READY' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -N > ctest-list.txt 2>&1
+          cat ctest-list.txt
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          output = Path("ctest-list.txt").read_text(encoding="utf-8", errors="replace")
+          match = re.search(r"Total Tests:\s*(\d+)", output)
+          if match is None:
+              raise SystemExit("::error::CTest test count could not be determined; refusing a pass.")
+          count = int(match.group(1))
+          if count < 1:
+              raise SystemExit("::error::CTest discovered zero tests; refusing a pass.")
+          print(f"CTest discovery: PASS ({count} test(s) found).")
+          PY
+
+      - name: Run CTest
+        if: ${{ steps.engine_preflight.outputs.engine_status == 'READY' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure
+          echo 'O3DE build/CTest: PASS (build succeeded; CTest ran after a nonzero test-count check).' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Final status summary
+        if: always()
+        shell: bash
+        env:
+          ENGINE_STATUS: ${{ steps.engine_preflight.outputs.engine_status }}
+          CONTROLLER_STATUS: ${{ steps.controller_benchmark.outputs.controller_status }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## O3DE validation status'
+            echo '- Controller syntax and unit tests: required gates; workflow fails on missing files, syntax errors, zero tests, or test failures.'
+            if [[ "$ENGINE_STATUS" == 'UNAVAILABLE' ]]; then
+              echo '- O3DE build/CTest: **UNAVAILABLE** (not a pass).'
+            elif [[ "$ENGINE_STATUS" == 'NOT_REQUESTED' ]]; then
+              echo '- O3DE build/CTest: **NOT REQUESTED**.'
+            elif [[ "$ENGINE_STATUS" == 'READY' ]]; then
+              echo '- O3DE build/CTest: **configured; inspect build and CTest steps above for outcome**.'
+            else
+              echo '- O3DE build/CTest: **status unavailable**; inspect preflight step.'
+            fi
+            if [[ "$CONTROLLER_STATUS" == 'NOT_CONFIGURED' ]]; then
+              echo '- Controller benchmark: **NOT CONFIGURED and NOT RUN**.'
+            else
+              echo '- Controller benchmark: **not run** (no benchmark outcome claimed).'
+            fi
+            echo '- Permissions: contents:read only; no write, commit, dispatch, retry loop, or secret mapping.'
+          } >> "$GITHUB_STEP_SUMMARY"

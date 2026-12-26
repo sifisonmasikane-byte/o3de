@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0.0",
+  "project": "Open 3D Engine (O3DE) — Forked Engine & Automated Benchmark Pipeline",
+  "execution_policy": {
+    "continuous_auto_chain": true,
+    "halt_on_credit_limit": false,
+    "fallback_order": [
+      "PRIMARY_CLOUD_LLM",
+      "FREE_TIER_FALLBACK_LLM",
+      "LOCAL_OLLAMA",
+      "ZERO_CREDIT_DETERMINISTIC_FALLBACK"
+    ],
+    "watchdog_poll_interval_sec": 180
+  },
+  "active_task": "O3DE-TASK-001",
+  "queued_tasks": [
+    "O3DE-TASK-001",
+    "O3DE-TASK-002",
+    "O3DE-TASK-003",
+    "O3DE-TASK-004",
+    "O3DE-TASK-005"
+  ],
+  "completed_tasks": [],
+  "last_verified_commit_sha": null,
+  "last_benchmark_sha256": null,
+  "credit_status": {
+    "state": "READY",
+    "checkpoint_branch": "wip/o3de-auto-checkpoint",
+    "resume_file": ".agent_checkpoint/RESUME_STATE.json"
+  }
+}
