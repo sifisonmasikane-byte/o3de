@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "O3DE-TASK-001": {
+      "action": "task_001_headless_build_baseline",
+      "timeout_sec": 5
+    }
+  }
+}
