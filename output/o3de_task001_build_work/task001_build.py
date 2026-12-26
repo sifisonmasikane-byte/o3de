@@ -3,8 +3,20 @@
 from __future__ import annotations
 import argparse, json, os, re, sys, time
 from pathlib import Path
-from test_task001_build import (GateError, preflight, disk_gib, write_overlay, run_stage,
+from test_task001_build import (GateError, PINNED_SHA, preflight, disk_gib, write_overlay, run_stage,
     resolve_targets, target_names, select_azcore_ctest_names, assert_ctest_passed)
+
+SAFE_EXCEPTION_NAMES = {"GateError", "NameError", "ImportError", "ModuleNotFoundError",
+    "AttributeError", "TypeError", "ValueError", "OSError", "TimeoutExpired"}
+
+def report_cli_exception(exc):
+    """Emit a useful GitHub annotation without printing exception text or secrets."""
+    kind = type(exc).__name__
+    safe_kind = kind if kind in SAFE_EXCEPTION_NAMES else "UnexpectedError"
+    message = f"runner CLI startup failed; exception={safe_kind}; details redacted"
+    print(f"::error title=Task001 runner startup::{message}", file=sys.stderr)
+    print(json.dumps({"outcome": "FAIL", "diagnostic": message}), file=sys.stderr)
+    return 2
 
 def run_build(source, workspace, build, thirdparty, expected_sha, report, logs):
     result = {"candidate": "O3DE Task 001 headless build", "source_sha": expected_sha,
@@ -55,7 +67,19 @@ def run_build(source, workspace, build, thirdparty, expected_sha, report, logs):
         result["outcome"] = "PASS"
     except Exception as exc:
         result["outcome"] = "BLOCKED" if isinstance(exc, GateError) and not result["stages"] else "FAIL"
-        result["blocker"] = f"{type(exc).__name__}: {exc}"
+        raw_kind = type(exc).__name__
+        safe_kind = raw_kind if raw_kind in SAFE_EXCEPTION_NAMES else "UnexpectedError"
+        if result["stages"]:
+            last_stage = next(reversed(result["stages"]))
+            stage = result["stages"][last_stage]
+            code = f"stage={last_stage}; status={stage.get('status', 'UNKNOWN')}"
+            if "exit_code" in stage:
+                code += f"; exit={stage['exit_code']}"
+        else:
+            code = "stage=preflight"
+        result["blocker"] = f"{code}; exception={safe_kind}; details redacted"
+        result["diagnostic"] = result["blocker"]
+        print(f"::error title=Task001 bounded attempt::{result['blocker']}", file=sys.stderr)
     finally:
         result["final_free_gib"] = round(disk_gib(workspace), 2)
         report.parent.mkdir(parents=True, exist_ok=True)
@@ -86,13 +110,26 @@ def main(argv=None):
             return run_build(a.source, a.workspace, a.build_dir, a.thirdparty_dir,
                              a.expected_sha, a.report, a.logs)
     except Exception as exc:
-        result = {"outcome": "BLOCKED", "blocker": f"{type(exc).__name__}: {exc}",
-                  "llm_benchmark": "NOT_CONFIGURED / NOT RUN"}
+        raw_kind = type(exc).__name__
+        safe_kind = raw_kind if raw_kind in SAFE_EXCEPTION_NAMES else "UnexpectedError"
+        diagnostic = f"stage=preflight; exception={safe_kind}; details redacted"
+        print(f"::error title=Task001 preflight::{diagnostic}", file=sys.stderr)
+        result = {"outcome": "BLOCKED", "blocker": diagnostic,
+                  "diagnostic": diagnostic, "llm_benchmark": "NOT CONFIGURED / NOT RUN"}
         rc = 2
+
     a.report.parent.mkdir(parents=True, exist_ok=True)
     a.report.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2, sort_keys=True))
     return rc
 
+def cli_entry():
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        return report_cli_exception(exc)
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli_entry())
